@@ -30,3 +30,25 @@ jobs:
         run: |
           go vet ./...
           go test -v ./...
+
+  compose-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Verify the base demo
+        run: |
+          docker compose up --build --wait
+          curl --fail --silent http://127.0.0.1:8000/channel/demo/playlist.m3u8
+          docker compose down
+      - name: Start full stack and verify worker ingest
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --build
+          bash scripts/compose_smoke.sh
+      - name: Print container logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.yml -f docker-compose.full.yml logs --no-color
+      - name: Stop disposable CI containers
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.full.yml down --volumes

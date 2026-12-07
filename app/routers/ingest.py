@@ -10,7 +10,9 @@ from fastapi import APIRouter, BackgroundTasks, Form, HTTPException, UploadFile
 
 from app import config
 from app.db import session_scope
-from app.models import IngestJobRow
+from app.ingest.jobs import dispatch_job, run_ingest_job
+from app.models import IngestJobRow, IngestWorkRow
+from app.storage import delete_source, persist_source
 
 router = APIRouter()
 
@@ -45,7 +47,7 @@ def _save_upload(file: UploadFile, dest: Path) -> None:
 
 
 @router.post("/ingest", status_code=202)
-async def ingest(
+def ingest(
     background: BackgroundTasks,
     file: UploadFile,
     title: str = Form(...),
@@ -57,18 +59,29 @@ async def ingest(
     upload_dir.mkdir(parents=True, exist_ok=True)
     stored = upload_dir / _safe_filename(file.filename)
     _save_upload(file, stored)
+    try:
+        source = persist_source(job_id, stored)
+    except Exception:
+        stored.unlink(missing_ok=True)
+        upload_dir.rmdir()
+        raise
+    if source.startswith("s3://"):
+        stored.unlink()
+        upload_dir.rmdir()
 
-    with session_scope() as s:
-        s.add(IngestJobRow(id=job_id, asset_id=asset_id, title=title, status="pending"))
+    try:
+        with session_scope() as s:
+            s.add(IngestJobRow(id=job_id, asset_id=asset_id, title=title, status="pending"))
+            s.flush()
+            s.add(IngestWorkRow(job_id=job_id, source=source))
+    except Exception:
+        delete_source(source)
+        raise
 
     if config.CELERY_BROKER_URL:
-        from app.ingest.tasks import ingest_task
-
-        ingest_task.delay(job_id, str(stored), asset_id, title)
+        background.add_task(dispatch_job, job_id)
     else:
-        from app.ingest.jobs import run_ingest_job
-
-        background.add_task(run_ingest_job, job_id, str(stored), asset_id, title)
+        background.add_task(run_ingest_job, job_id)
 
     return {"job_id": job_id, "asset_id": asset_id, "status": "pending"}
 

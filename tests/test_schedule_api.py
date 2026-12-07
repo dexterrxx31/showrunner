@@ -180,3 +180,66 @@ def test_clear_schedule_reverts_to_catalog_loop(client, monkeypatch):
     _pin_clock(monkeypatch, 5)
     channel.reset_timeline()
     assert client.get("/channel/demo/now").status_code == 200
+
+
+def _media_sequence(response):
+    return int(next(line.split(":", 1)[1] for line in response.text.splitlines()
+                    if line.startswith("#EXT-X-MEDIA-SEQUENCE:")))
+
+
+def test_schedule_cutover_keeps_the_advertised_tail(client, monkeypatch):
+    from app.db import session_scope
+    from app.models import AssetRow, SegmentRow
+
+    monkeypatch.setattr(config, "MANIFEST_CACHE_TTL", 0)
+    with session_scope() as session:
+        session.add(AssetRow(id="short", title="Short", segments=[
+            SegmentRow(idx=0, uri="/segments/short/00000.ts", duration=3.0),
+        ]))
+
+    def programme(asset_id):
+        return {"filler_asset_id": "ident", "period_seconds": 16,
+                "entries": [{"asset_id": asset_id, "start_offset": 0}]}
+
+    url = "/channel/demo/playlist.m3u8"
+    _pin_clock(monkeypatch, 3600)
+    assert client.put("/schedule", json=programme("short")).status_code == 200
+    before = client.get(url)
+    assert _media_sequence(before) == 943
+    assert client.put("/schedule", json=programme("movie")).status_code == 200
+    assert client.put("/schedule", json=programme("short")).status_code == 409
+    assert client.get("/schedule").json()["entries"][0]["asset_id"] == "movie"
+    assert client.get(url).text == before.text
+    assert client.get(url).headers["X-Showrunner-Revision"] == "1"
+
+    snapshot = client.get("/channel/demo/snapshot.json")
+    assert snapshot.json()["version"] == 2
+    assert client.get("/channel/demo/snapshot.json", headers={"If-None-Match": snapshot.headers["ETag"]}).status_code == 304
+    cutover = datetime.fromisoformat(snapshot.json()["cycles"][-1]["snapshot"]["epoch"])
+    _pin_clock(monkeypatch, (cutover - EPOCH).total_seconds() - 0.000001)
+    old_window = client.get(url)
+    assert old_window.headers["Cache-Control"] == "max-age=0"
+
+    _pin_clock(monkeypatch, (cutover - EPOCH).total_seconds())
+    channel.reset_timeline()
+    new_window = client.get(url)
+    assert _media_sequence(new_window) == _media_sequence(old_window) + 1
+    old_uris = [line for line in old_window.text.splitlines() if line.startswith("/segments/")]
+    new_uris = [line for line in new_window.text.splitlines() if line.startswith("/segments/")]
+    assert new_uris[:-1] == old_uris[1:]
+    assert new_window.headers["X-Showrunner-Revision"] == "2"
+    assert new_uris[-1] == "/segments/movie/00000.ts"
+    assert client.get("/channel/demo/now").json()["on_air"]["asset_id"] == "movie"
+    assert client.get("/epg.json?hours=1").json()[0]["asset_id"] == "movie"
+
+    assert client.put("/schedule", json=programme("short")).status_code == 200
+    assert client.get(url).text == new_window.text
+
+
+def test_rejects_a_programme_pushed_past_cycle_by_filler(client):
+    result = client.put("/schedule", json={
+        "filler_asset_id": "ident", "period_seconds": 17,
+        "entries": [{"asset_id": "movie", "start_offset": 5}],
+    })
+    assert result.status_code == 422
+    assert any("once filler is applied" in error for error in result.json()["detail"])

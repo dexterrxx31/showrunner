@@ -14,6 +14,8 @@ from datetime import datetime, timedelta
 
 def programmes_in_window(timeline, now: datetime, hours: float):
     """Yield (start, stop, ProgrammeBlock) across [now, now + hours)."""
+    if hasattr(timeline, "programmes_in_window"):
+        return timeline.programmes_in_window(now, hours)
     epoch = timeline.epoch
     cycle = timeline.cycle_duration
     blocks = timeline.programme_blocks()

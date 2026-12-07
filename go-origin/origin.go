@@ -50,6 +50,10 @@ func LoadSnapshot(path string) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseSnapshot(data)
+}
+
+func parseSnapshot(data []byte) (*Snapshot, error) {
 	var s Snapshot
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, err
@@ -66,10 +70,27 @@ func (s *Snapshot) prepare() error {
 		return fmt.Errorf("parse epoch: %w", err)
 	}
 	s.epochMicros = t.UTC().UnixMicro()
+	if len(s.Segments) == 0 || s.TargetDuration <= 0 || s.CycleDuration < 1e-6 || s.CycleDuration > 1e9 ||
+		s.WrapDisc < 0 || s.WrapDisc > 1 || s.Segments[0].StartOffset != 0 || s.Segments[0].InternalDisc != 0 {
+		return fmt.Errorf("invalid snapshot cycle")
+	}
 	s.starts = make([]float64, len(s.Segments))
+	s.internalTotal = 0
+	nextStart := 0.0
 	for i := range s.Segments {
-		s.starts[i] = s.Segments[i].StartOffset
-		s.internalTotal += int64(s.Segments[i].InternalDisc)
+		segment := s.Segments[i]
+		if segment.URI == "" || segment.Duration < 1e-6 || segment.Duration > float64(s.TargetDuration) ||
+			segment.InternalDisc < 0 || segment.InternalDisc > 1 || segment.StartOffset >= s.CycleDuration ||
+			math.Abs(segment.StartOffset-nextStart) > 1e-6 ||
+			(i > 0 && segment.StartOffset-s.starts[i-1] < 1e-6) {
+			return fmt.Errorf("invalid snapshot segment %d", i)
+		}
+		s.starts[i] = segment.StartOffset
+		s.internalTotal += int64(segment.InternalDisc)
+		nextStart = segment.StartOffset + segment.Duration
+	}
+	if math.Abs(nextStart-s.CycleDuration) > 1e-6 {
+		return fmt.Errorf("cycle duration does not match its segments")
 	}
 	return nil
 }
@@ -141,23 +162,30 @@ func (s *Snapshot) Render(nowMicros int64, size int) (string, error) {
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n", s.TargetDuration)
-	fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:%d\n#EXT-X-DISCONTINUITY-SEQUENCE:%d\n",
-		first, s.discBefore(first))
+	writeHeader(&b, s.TargetDuration, first, s.discBefore(first))
 
 	for g := first; g <= current; g++ {
 		seg := s.Segments[g%s.n()]
-		if s.disc(g) {
-			b.WriteString("#EXT-X-DISCONTINUITY\n")
-		}
-		if seg.CueOut != nil {
-			fmt.Fprintf(&b, "#EXT-X-CUE-OUT:%.3f\n", *seg.CueOut)
-		}
-		if seg.CueIn {
-			b.WriteString("#EXT-X-CUE-IN\n")
-		}
-		fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", s.pdt(g))
-		fmt.Fprintf(&b, "#EXTINF:%.3f,%s\n%s\n", seg.Duration, seg.AssetTitle, seg.URI)
+		writeSegment(&b, seg, s.disc(g), s.pdt(g))
 	}
 	return b.String(), nil
+}
+
+func writeHeader(b *strings.Builder, target int, first, joins int64) {
+	fmt.Fprintf(b, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n", target)
+	fmt.Fprintf(b, "#EXT-X-MEDIA-SEQUENCE:%d\n#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", first, joins)
+}
+
+func writeSegment(b *strings.Builder, segment Segment, join bool, stamp string) {
+	if join {
+		b.WriteString("#EXT-X-DISCONTINUITY\n")
+	}
+	if segment.CueOut != nil {
+		fmt.Fprintf(b, "#EXT-X-CUE-OUT:%.3f\n", *segment.CueOut)
+	}
+	if segment.CueIn {
+		b.WriteString("#EXT-X-CUE-IN\n")
+	}
+	fmt.Fprintf(b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", stamp)
+	fmt.Fprintf(b, "#EXTINF:%.3f,%s\n%s\n", segment.Duration, segment.AssetTitle, segment.URI)
 }

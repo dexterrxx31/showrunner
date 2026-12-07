@@ -52,7 +52,7 @@ def load_catalog_from_db(session) -> list[Asset]:
 
     rows = (
         session.query(AssetRow)
-        .order_by(AssetRow.position, AssetRow.created_at)
+        .order_by(AssetRow.position, AssetRow.created_at, AssetRow.id)
         .all()
     )
     assets = []

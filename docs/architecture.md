@@ -161,6 +161,12 @@ scheduler at request time. showrunner splits along that line:
 - **Data plane (Go, `go-origin/`)** serves manifests from the snapshot with
   pure arithmetic, reimplementing only `render_media_playlist`.
 
+For database-backed channels, a schedule write and its playout snapshot commit
+in the same transaction. A revision includes an activation time, the media and
+discontinuity sequence at that boundary, and the previous cycle for viewers
+whose playlist still overlaps it. Go polls the control plane with conditional
+requests, so the manifest request path still reads only memory.
+
 The Go origin is validated **byte-for-byte** against the canonical Python
 renderer: `scripts/gen_go_fixtures.py` emits golden manifests from the Python
 code and `go test` asserts the Go output matches every one. Result: ~16×

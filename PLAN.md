@@ -205,7 +205,8 @@ one-command `docker compose up`.
 showrunner/
 ├── PLAN.md                  ← this file
 ├── README.md
-├── docker-compose.yml       # api now; postgres/redis/minio via --profile full
+├── docker-compose.yml       # standalone API and synthetic demo
+├── docker-compose.full.yml  # PostgreSQL, Redis, MinIO, worker, gateway
 ├── Dockerfile
 ├── app/
 │   ├── main.py              # FastAPI wiring

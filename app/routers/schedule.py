@@ -16,10 +16,13 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 import app.routers.channel as channel
-from app.core.catalog import CHANNEL_ID_PATTERN, CatalogNotFound, load_catalog_from_db
-from app.core.schedule import validate_schedule
+from app import config
+from app.core.catalog import CHANNEL_ID_PATTERN, CatalogNotFound, channel_epoch, load_catalog_from_db
+from app.core.schedule import ScheduleDef, ScheduledTimeline, validate_schedule
+from app.core.timeline import LoopingTimeline
 from app.db import session_scope
 from app.models import AdBreakRow, ChannelSettingsRow, ScheduleEntryRow
+from app.playout import RevisionPending, asset_count, lock_playout, publish_revision
 
 router = APIRouter()
 
@@ -62,9 +65,31 @@ def _catalog(session) -> dict:
     return {a.id: a for a in assets}
 
 
-def _write_schedule(session, channel_id, filler_asset_id, period_seconds, entries, ad_breaks) -> None:
+def _stage_revision(session, channel_id, catalog, entries=(), filler=None, period=None, ad_breaks=(), *, deleting=False):
+    if config.CATALOG_SOURCE != "db":
+        return
+    row = lock_playout(session, channel_id)
+    if not catalog:
+        return
+    epoch = config.CHANNEL_EPOCH if deleting else channel_epoch(session, channel_id)
+    if entries:
+        schedule = ScheduleDef.build([(catalog[asset_id], offset) for asset_id, offset in entries],
+                                     catalog[filler], period, ad_breaks)
+        timeline = ScheduledTimeline(schedule, epoch)
+        catalog_size = None
+    else:
+        timeline = LoopingTimeline(list(catalog.values()), epoch)
+        catalog_size = asset_count(session)
+    try:
+        publish_revision(row, timeline, channel.utcnow(), catalog_size=catalog_size)
+    except RevisionPending as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _write_schedule(session, channel_id, filler_asset_id, period_seconds, entries, ad_breaks, catalog) -> None:
     """Persist a channel's schedule atomically. `entries`: [(asset_id, offset)];
     `ad_breaks`: [(offset, duration)]. Shared by PUT and the AI director."""
+    _stage_revision(session, channel_id, catalog, entries, filler_asset_id, period_seconds, ad_breaks)
     session.query(ScheduleEntryRow).filter(
         ScheduleEntryRow.channel_id == channel_id
     ).delete()
@@ -141,6 +166,7 @@ def _put_schedule(channel_id: str, body: ScheduleIn) -> dict:
             body.period_seconds,
             [(e.asset_id, e.start_offset) for e in body.entries],
             [(a.start_offset, a.duration) for a in body.ad_breaks],
+            catalog,
         )
     channel.reset_timeline(channel_id)
     return {"status": "ok", "entries": len(body.entries), "ad_breaks": len(body.ad_breaks)}
@@ -176,20 +202,25 @@ def _generate(channel_id: str, body: GenerateIn) -> dict:
             result["period_seconds"],
             [(e["asset_id"], e["start_offset"]) for e in result["entries"]],
             [(a["start_offset"], a["duration"]) for a in result["ad_breaks"]],
+            _catalog(s),
         )
     channel.reset_timeline(channel_id)
     return {"status": "ok", "channel_id": channel_id, **result}
 
 
-def _clear(channel_id: str) -> dict:
+def _clear(channel_id: str, *, deleting: bool = False) -> dict:
     with session_scope() as s:
+        _stage_revision(s, channel_id, _catalog(s), deleting=deleting)
         s.query(ScheduleEntryRow).filter(
             ScheduleEntryRow.channel_id == channel_id
         ).delete()
         s.query(AdBreakRow).filter(AdBreakRow.channel_id == channel_id).delete()
         settings = s.get(ChannelSettingsRow, channel_id)
         if settings is not None:
-            settings.filler_asset_id = None
+            if deleting:
+                s.delete(settings)
+            else:
+                settings.filler_asset_id = None
     channel.reset_timeline(channel_id)
     return {"status": "ok"}
 
@@ -234,13 +265,7 @@ def create_channel(body: ChannelIn) -> dict:
 
 @router.delete("/channels/{channel_id}")
 def delete_channel(channel_id: str) -> dict:
-    _clear(channel_id)
-    with session_scope() as s:
-        settings = s.get(ChannelSettingsRow, channel_id)
-        if settings is not None:
-            s.delete(settings)
-    channel.reset_timeline(channel_id)
-    return {"status": "ok"}
+    return _clear(channel_id, deleting=True)
 
 
 # --- per-channel schedule -------------------------------------------------

@@ -10,6 +10,7 @@ what keeps the timeline resolver drift-free.
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 
 from app import config
@@ -38,7 +39,7 @@ def build_ffmpeg_cmd(input_path: str | Path, out_pattern: str | Path) -> list[st
     ]
 
 
-def probe_duration(path: str | Path) -> float:
+def probe_duration(path: str | Path, *, timeout: float | None = None) -> float:
     out = subprocess.run(
         [
             "ffprobe", "-v", "error",
@@ -47,6 +48,7 @@ def probe_duration(path: str | Path) -> float:
         ],
         capture_output=True,
         text=True,
+        timeout=timeout,
     )
     if out.returncode != 0:
         raise NormalizeError(f"ffprobe failed for {path}: {out.stderr.strip()}")
@@ -54,7 +56,7 @@ def probe_duration(path: str | Path) -> float:
 
 
 def normalize_and_segment(
-    input_path: str | Path, out_dir: str | Path
+    input_path: str | Path, out_dir: str | Path, *, deadline: float | None = None
 ) -> list[tuple[str, float]]:
     """Transcode + segment into out_dir. Returns [(filename, duration), ...]."""
     out_dir = Path(out_dir)
@@ -66,6 +68,7 @@ def normalize_and_segment(
         build_ffmpeg_cmd(input_path, out_dir / "%05d.ts"),
         capture_output=True,
         text=True,
+        timeout=_remaining(deadline),
     )
     if result.returncode != 0:
         raise NormalizeError(f"ffmpeg failed: {result.stderr.strip()[-2000:]}")
@@ -73,7 +76,16 @@ def normalize_and_segment(
     segments = sorted(out_dir.glob("*.ts"))
     if not segments:
         raise NormalizeError("ffmpeg produced no segments")
-    return [(ts.name, probe_duration(ts)) for ts in segments]
+    return [(ts.name, probe_duration(ts, timeout=_remaining(deadline))) for ts in segments]
+
+
+def _remaining(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise NormalizeError("ingest exceeded its time limit")
+    return remaining
 
 
 def _upsert_asset(session, asset_id: str, title: str, segments: list[Segment], position: int) -> None:
@@ -100,14 +112,19 @@ def ingest_asset(
     position: int = 0,
 ) -> Asset:
     """Normalize a file, store its segments, and register it in the catalog."""
-    work = Path(workdir) / asset_id
-    seg_meta = normalize_and_segment(input_path, work)
+    asset = prepare_asset(input_path, asset_id, title, store, Path(workdir) / asset_id)
+    _upsert_asset(session, asset_id, title, list(asset.segments), position)
+    return asset
+
+
+def prepare_asset(input_path, asset_id, title, store, work, *, prefix=None, deadline=None) -> Asset:
+    seg_meta = normalize_and_segment(input_path, work, deadline=deadline)
 
     segments: list[Segment] = []
     for filename, duration in seg_meta:
+        _remaining(deadline)
         data = (work / filename).read_bytes()
-        uri = store.put(asset_id, filename, data)
+        uri = store.put(prefix or asset_id, filename, data)
         segments.append(Segment(uri=uri, duration=duration))
 
-    _upsert_asset(session, asset_id, title, segments, position)
     return Asset(id=asset_id, title=title, segments=tuple(segments))

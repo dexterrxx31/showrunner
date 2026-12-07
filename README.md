@@ -50,6 +50,15 @@ Or with Docker:
 docker compose up --build
 ```
 
+The base stack generates a small synthetic catalog on first boot. For the
+worker, PostgreSQL, Redis, and S3-compatible storage, start the full stack and
+run the upload-to-playback smoke test:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --build
+bash scripts/compose_smoke.sh
+```
+
 ## Endpoints
 
 | Endpoint | Description |
@@ -81,9 +90,9 @@ curl -F "title=Late Night Movie" -F "file=@movie.mp4" http://localhost:8000/inge
 # → {"job_id": "...", "asset_id": "late-night-movie-xxxxxxxx", "status": "pending"}
 ```
 
-Ingest runs in-process by default (no broker needed). Set `SHOWRUNNER_BROKER`
-to route it to a Celery worker, and `SHOWRUNNER_STORAGE=s3` to store segments
-in MinIO/S3; see `docker compose --profile full up`.
+Ingest runs in-process by default. The full Compose stack uses Celery and
+stores source files and segments in MinIO. A periodic job redispatches uploads
+that could not reach the broker and reclaims jobs whose worker lease expired.
 
 ## Programming a schedule
 
@@ -221,6 +230,12 @@ origin with no database or scheduler. `showrunner` splits along that line:
 The Go origin is validated **byte-for-byte** against the canonical Python
 renderer: `scripts/gen_go_fixtures.py` emits 126 golden manifests from the
 Python code, and `go test` asserts the Go output matches every one.
+
+With the database catalog, run Go with `SHOWRUNNER_CONTROL_URL` pointing to the
+Python API to refresh snapshots in the background. Set `SHOWRUNNER_CHANNELS`
+to a comma-separated list of channel IDs (default `demo`). Live edits switch at
+a future segment boundary. The playlist carries `X-Showrunner-Revision` for
+the version currently on air. See [Operations](docs/operations.md) for details.
 
 Throughput serving the same channel (`wrk -t4 -c64 -d10s`, Apple Silicon, one
 process each):

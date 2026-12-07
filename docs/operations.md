@@ -54,11 +54,21 @@ Defaults to SQLite + local disk + in-process ingest; no Postgres/Redis/MinIO.
 
 ### Full stack (Docker)
 ```bash
-docker compose up                       # app only (demo catalog)
-docker compose --profile full up        # + Postgres, Redis, MinIO, Celery worker
+docker compose up --build
+docker compose -f docker-compose.yml -f docker-compose.full.yml up -d --build
+bash scripts/compose_smoke.sh
 ```
-The `full` profile wires the worker to Postgres/Redis and segment storage to
-MinIO; flip `SHOWRUNNER_CATALOG_SOURCE=db` to serve ingested content.
+
+Both modes use `http://127.0.0.1:8000`. Stop the base stack before starting the
+full configuration. The full configuration connects the API and Celery to the
+same PostgreSQL and Redis instances. MinIO keeps source objects private, and
+nginx serves the published segment prefix. The first full build compiles the
+pinned MinIO community release from source.
+
+Run one Celery beat service for broker dispatch recovery. Workers allow up to
+three attempts per job. The default worker lease covers
+the 900-second ingest timeout plus a 30-second margin. Change the timeout by
+setting `SHOWRUNNER_INGEST_TIMEOUT` in worker processes.
 
 ## Production topology
 
@@ -100,8 +110,19 @@ cd go-origin && go build -o origin .
 SHOWRUNNER_SNAPSHOT_DIR=/srv/snapshots ./origin           # serves /channel/{id}/playlist.m3u8
 ```
 
-Re-export snapshots whenever a schedule changes (e.g. from a control-plane hook
-after `PUT /schedule`).
+For a database-backed channel, use the control plane URL for automatic refresh:
+
+```bash
+cd go-origin && go build -o origin .
+SHOWRUNNER_CONTROL_URL=http://127.0.0.1:8000 SHOWRUNNER_CHANNELS=demo ./origin
+```
+
+The origin checks for a new document once a second and keeps serving its last
+validated document when a refresh fails. `X-Showrunner-Revision` identifies
+the active cycle. Keep clocks synchronized when running several origins.
+Static files are loaded at startup and need a restart to pick up a new export.
+An origin that loses contact continues on the last revision it received. The
+revision header lets operators identify origins that missed an update.
 
 ### Benchmark
 Same channel, one process each, `wrk -t4 -c64 -d10s` (Apple Silicon):
@@ -139,6 +160,11 @@ fails if they drift.
 - **Schema changes** (new columns) require a fresh database in dev; showrunner
   uses `create_all`, not migrations. Add Alembic before running a long-lived
   production database.
+- **Schedule edits** after playback starts stage a revision at a future segment
+  boundary. The schedule API reads back the accepted edit immediately. Playback
+  and the guide continue to use the previous schedule until cutover. A second
+  schedule write returns `409` while a revision is staged. The new playout and
+  ingest tables are created at API startup alongside existing tables.
 - **True-encode** needs segments on local disk (not S3) and an ffmpeg with
   `drawtext` for the channel-name overlay; without it, branding degrades to a
   plain bar automatically.

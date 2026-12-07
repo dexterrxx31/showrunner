@@ -9,7 +9,7 @@ MANIFEST_CACHE_TTL = float(os.environ.get("SHOWRUNNER_MANIFEST_TTL", "1.0"))
 
 # Where the channel reads its asset list: "json" (Phase 0/1 demo file) or
 # "db" (Phase 2 ingested catalog). Defaults to db when a database is set.
-DATABASE_URL = os.environ.get("SHOWRUNNER_DB", "sqlite:///data/showrunner.db")
+DATABASE_URL = os.environ.get("SHOWRUNNER_DB") or "sqlite:///data/showrunner.db"
 CATALOG_SOURCE = os.environ.get(
     "SHOWRUNNER_CATALOG_SOURCE", "db" if os.environ.get("SHOWRUNNER_DB") else "json"
 )
@@ -18,6 +18,9 @@ _epoch_raw = os.environ.get("SHOWRUNNER_EPOCH", "2026-01-01T00:00:00+00:00")
 CHANNEL_EPOCH = datetime.fromisoformat(_epoch_raw)
 if CHANNEL_EPOCH.tzinfo is None:
     CHANNEL_EPOCH = CHANNEL_EPOCH.replace(tzinfo=timezone.utc)
+
+PLAYOUT_REFRESH_SECONDS = 1.0
+PLAYOUT_ACTIVATION_LEAD = 10.0
 
 # --- access control ---------------------------------------------------------
 # When set, POST/PUT/PATCH/DELETE require this key (X-API-Key or Bearer).
@@ -30,6 +33,7 @@ CORS_ORIGINS = [
 UPLOAD_DIR = os.environ.get("SHOWRUNNER_UPLOAD_DIR", "data/uploads")
 WORK_DIR = os.environ.get("SHOWRUNNER_WORK_DIR", "data/work")
 MAX_UPLOAD_BYTES = int(os.environ.get("SHOWRUNNER_MAX_UPLOAD_BYTES", str(4 * 1024**3)))
+INGEST_TIMEOUT_SECONDS = int(os.environ.get("SHOWRUNNER_INGEST_TIMEOUT", "900"))
 
 # Uniform normalization ladder: every asset is transcoded to this exact spec
 # so segments from different assets are interchangeable at playout time.

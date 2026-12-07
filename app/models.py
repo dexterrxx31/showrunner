@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -85,6 +85,14 @@ class AdBreakRow(Base):
     duration: Mapped[float] = mapped_column(Float, nullable=False)
 
 
+class ChannelPlayoutRow(Base):
+    __tablename__ = "channel_playout"
+
+    channel_id: Mapped[str] = mapped_column(String, primary_key=True)
+    document: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    catalog_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
 class IngestJobRow(Base):
     __tablename__ = "ingest_jobs"
 
@@ -100,3 +108,14 @@ class IngestJobRow(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class IngestWorkRow(Base):
+    __tablename__ = "ingest_work"
+
+    job_id: Mapped[str] = mapped_column(ForeignKey("ingest_jobs.id", ondelete="CASCADE"), primary_key=True)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    token: Mapped[str | None] = mapped_column(String, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    lease_until: Mapped[float] = mapped_column(Float, default=0.0)
+    dispatch_after: Mapped[float] = mapped_column(Float, default=0.0, index=True)

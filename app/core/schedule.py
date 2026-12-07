@@ -19,6 +19,7 @@ import bisect
 import math
 from dataclasses import dataclass, field
 from datetime import timedelta
+from itertools import accumulate
 
 from app.core.timeline import (
     Asset,
@@ -30,6 +31,11 @@ from app.core.timeline import (
 )
 
 EPS = 1e-6
+MAX_CYCLE_SEGMENTS = 100_000
+
+
+class ScheduleTimingError(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -66,12 +72,15 @@ def validate_schedule(
     errors: list[str] = []
     if filler is None:
         errors.append("a filler asset is required")
-    if period <= 0:
-        errors.append("period must be positive")
+    if not math.isfinite(period) or period <= 0:
+        errors.append("period must be finite and positive")
     ordered = sorted(entries, key=lambda e: e[1])
     prev_end = 0.0
     prev_title = None
     for asset, offset in ordered:
+        if not math.isfinite(offset):
+            errors.append(f"'{asset.title}' has a non-finite start offset")
+            continue
         if offset < -EPS:
             errors.append(f"'{asset.title}' has a negative start offset")
         if offset + asset.duration > period + EPS:
@@ -86,10 +95,18 @@ def validate_schedule(
         prev_end = max(prev_end, offset + asset.duration)
         prev_title = asset.title
     for i, (offset, duration) in enumerate(ad_breaks or []):
+        if not math.isfinite(offset) or not math.isfinite(duration):
+            errors.append(f"ad break {i + 1} has non-finite timing")
+            continue
         if duration <= 0:
             errors.append(f"ad break {i + 1} has a non-positive duration")
         if offset < -EPS or offset + duration > period + EPS:
             errors.append(f"ad break {i + 1} falls outside the cycle period")
+    if not errors and entries:
+        try:
+            ScheduledTimeline._build_cycle(ScheduleDef.build(entries, filler, period), check_timing=True)
+        except ScheduleTimingError as exc:
+            errors.append(str(exc))
     return errors
 
 
@@ -128,7 +145,7 @@ class ScheduledTimeline:
         self.target_duration = max(1, math.ceil(max(s.duration for s in self._cycle)))
 
         self._internal_disc, self._wrap_disc = self._discontinuity_flags()
-        self._internal_total = sum(self._internal_disc)
+        self._internal_prefix = list(accumulate(self._internal_disc, initial=0))
         self._blocks, self._block_starts = self._build_blocks()
         self._cue_out, self._cue_in = self._build_cue_points(schedule.ad_breaks)
 
@@ -149,15 +166,22 @@ class ScheduledTimeline:
 
     # -- construction ------------------------------------------------------
 
-    def _build_cycle(self, sched: ScheduleDef) -> list[_CycleSegment]:
+    @staticmethod
+    def _build_cycle(sched: ScheduleDef, *, check_timing: bool = False) -> list[_CycleSegment]:
         cyc: list[_CycleSegment] = []
         cursor = 0.0
         fsegs = sched.filler.segments
+        if not math.isfinite(sched.period) or sched.period <= 0:
+            raise ScheduleTimingError("period must be finite and positive")
+        if not fsegs or any(not math.isfinite(seg.duration) or seg.duration <= 0 for seg in fsegs):
+            raise ScheduleTimingError("filler must have positive segment durations")
 
         def lay_filler_until(limit: float) -> None:
             nonlocal cursor
             fi = 0
             while cursor + EPS < limit:
+                if len(cyc) >= MAX_CYCLE_SEGMENTS:
+                    raise ScheduleTimingError("schedule exceeds the compiled segment limit")
                 seg = fsegs[fi % len(fsegs)]
                 cyc.append(
                     _CycleSegment(
@@ -172,8 +196,14 @@ class ScheduledTimeline:
                 fi += 1
 
         for asset, target in sched.entries:
+            if check_timing and cursor > target + EPS:
+                raise ScheduleTimingError(f"'{asset.title}' starts before the previous compiled programme ends")
             if target > cursor + EPS:
                 lay_filler_until(target)
+            if check_timing and cursor + asset.duration > sched.period + EPS:
+                raise ScheduleTimingError(f"'{asset.title}' ends after the cycle once filler is applied")
+            if len(cyc) + len(asset.segments) > MAX_CYCLE_SEGMENTS:
+                raise ScheduleTimingError("schedule exceeds the compiled segment limit")
             for i, seg in enumerate(asset.segments):
                 cyc.append(
                     _CycleSegment(seg.uri, seg.duration, asset.id, asset.title, i)
@@ -236,7 +266,7 @@ class ScheduledTimeline:
             return 0
         n = self._n
         full, rem = divmod(g, n)
-        total = full * self._internal_total + sum(self._internal_disc[1:rem])
+        total = full * self._internal_prefix[-1] + self._internal_prefix[rem]
         total += ((g - 1) // n) * self._wrap_disc
         return total
 

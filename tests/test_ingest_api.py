@@ -128,3 +128,91 @@ def test_upload_over_size_limit_is_rejected(client, tmp_path, monkeypatch):
     assert r.status_code == 413
     leftovers = [p for p in (tmp_path / "uploads").rglob("*") if p.is_file()]
     assert leftovers == []
+
+
+def test_catalog_refresh_stages_new_assets_from_another_writer(client, monkeypatch):
+    from datetime import datetime, timedelta
+
+    from app.db import session_scope
+    from app.models import AssetRow, SegmentRow
+
+    monkeypatch.setattr(config, "PLAYOUT_REFRESH_SECONDS", 0)
+    now = config.CHANNEL_EPOCH + timedelta(hours=1)
+    monkeypatch.setattr(channel, "utcnow", lambda: now)
+    url = "/channel/demo/snapshot.json"
+
+    def add_asset(asset_id):
+        with session_scope() as session:
+            session.add(AssetRow(id=asset_id, title=asset_id, segments=[
+                SegmentRow(idx=0, uri=f"/segments/{asset_id}/00000.ts", duration=4.0),
+            ]))
+
+    add_asset("first")
+    assert client.get(url).json()["version"] == 1
+    add_asset("second")
+    staged = client.get(url).json()
+    assert staged["version"] == 2
+    assert len(staged["cycles"]) == 2
+    assert client.get("/channel/demo/now").json()["on_air"]["asset_id"] == "first"
+    now = datetime.fromisoformat(staged["cycles"][-1]["snapshot"]["epoch"]) + timedelta(seconds=4)
+    assert client.get("/channel/demo/now").json()["on_air"]["asset_id"] == "second"
+
+
+def test_reconciler_recovers_broker_failure_and_expired_lease(client, tmp_path, monkeypatch):
+    from app.core.timeline import Asset, Segment
+    from app.db import session_scope
+    from app.ingest import jobs, tasks
+    from app.models import AssetRow, IngestJobRow, IngestWorkRow
+
+    monkeypatch.setattr(config, "CELERY_BROKER_URL", "memory://")
+    monkeypatch.setattr(config, "INGEST_TIMEOUT_SECONDS", 10)
+    monkeypatch.setattr(config, "STORAGE_BACKEND", "local")
+    now = 1000.0
+    monkeypatch.setattr(jobs, "time", type("Clock", (), {"time": staticmethod(lambda: now),
+                                                        "monotonic": staticmethod(lambda: now)}))
+    deliveries = []
+
+    def broker_down(**_kwargs):
+        raise OSError("broker unavailable")
+
+    monkeypatch.setattr(tasks.ingest_task, "apply_async", broker_down)
+    response = client.post("/ingest", data={"title": "Recover"}, files={"file": ("clip.mp4", b"clip")})
+    assert response.status_code == 202
+    job_id = response.json()["job_id"]
+    asset_id = response.json()["asset_id"]
+    assert client.get(f"/ingest/{job_id}").json()["status"] == "pending"
+
+    monkeypatch.setattr(tasks.ingest_task, "apply_async", lambda *, args, retry: deliveries.append(args[0]))
+    now += 31
+    jobs.reconcile_jobs()
+    assert deliveries == [job_id]
+    first_claim = jobs._claim(job_id, None)
+    assert first_claim is not None
+    jobs.run_ingest_job(job_id)
+    assert client.get(f"/ingest/{job_id}").json()["status"] == "running"
+    assert jobs._claim(job_id, None) is None
+    previous_token = first_claim.token
+    prefix = tmp_path / "segments" / asset_id / previous_token
+    prefix.mkdir(parents=True)
+    (prefix / "partial.ts").write_bytes(b"partial result")
+
+    def prepare(path, asset, title, store, work, *, prefix, deadline):
+        assert path.read_bytes() == b"clip"
+        assert not jobs._finish(job_id, previous_token, error="stale worker")
+        location = store.put(prefix, "00000.ts", b"complete result")
+        return Asset(asset, title, (Segment(location, 4.0),))
+
+    monkeypatch.setattr(jobs, "prepare_asset", prepare)
+    now += 41
+    jobs.reconcile_jobs()
+    assert deliveries == [job_id, job_id]
+    jobs.run_ingest_job(job_id)
+    jobs.run_ingest_job(job_id)
+    with session_scope() as session:
+        assert session.get(IngestJobRow, job_id).status == "done"
+        assert session.get(IngestWorkRow, job_id).attempts == 2
+        assert session.query(AssetRow).count() == 1
+        uri = session.get(AssetRow, asset_id).segments[0].uri
+    assert not prefix.exists()
+    assert not list((tmp_path / "uploads").rglob("*.mp4"))
+    assert (tmp_path / "segments" / uri.removeprefix("/segments/")).read_bytes() == b"complete result"
